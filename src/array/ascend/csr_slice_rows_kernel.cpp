@@ -136,6 +136,19 @@ __aicore__ inline void WriteRange(LocalTensor<T> tile, GlobalTensor<T> dst,
   }
 }
 
+// Publish both fields in a single DMA. The host only enables the source
+// table when every AIV has materialized its portion of the selected rows.
+template <typename T>
+__aicore__ inline void StoreScanTotal(LocalTensor<T> tile, GlobalTensor<int64_t> totals,
+                                     int64_t sum, bool wrote_starts) {
+  Fence<HardEvent::MTE3_S>();
+  auto total = tile.template ReinterpretCast<int64_t>();
+  total.SetValue(0, sum);
+  total.SetValue(1, wrote_starts);
+  Fence<HardEvent::S_MTE3>();
+  Store(totals[GetBlockIdx() * kCsrOffsetStride], total, 2);
+}
+
 // Write exclusive row offsets relative to the start of this AIV's slice.
 // The last output slot holds the end offset. Publish the local edge count
 // or -1 for an invalid row, negative degree or prefix overflow.
@@ -170,18 +183,13 @@ __aicore__ inline void ScanRows(LocalTensor<T> tile, const __gm__ T* indptr,
     Store(output[pos], tile, n);
     pos += n;
   }
-  Fence<HardEvent::MTE3_S>();
-  auto total = tile.template ReinterpretCast<int64_t>();
-  total.SetValue(0, sum);
-  Fence<HardEvent::S_MTE3>();
-  Store(totals[GetBlockIdx() * kCsrOffsetStride], total, 1);
+  StoreScanTotal(tile, totals, sum, false);
 }
 
 // Each AIV scans one tile of local offsets in int32, for either CSR width.
 // Reserve at most 128 KiB plus one DMA block for the cached int64 indptr.
-constexpr uint32_t kScanSize = 256;
+constexpr uint32_t kScanSize = kCsrScanSize;
 constexpr uint32_t kScanPad = kScanSize / 2;
-constexpr uint32_t kScanCacheRows = 16384;
 static_assert(kTileElements >= 4 * kScanSize, "Insufficient scan workspace");
 
 // Inclusive scan with zero padding on the left. Small shifts need Gather
@@ -215,12 +223,13 @@ __aicore__ inline int32_t VectorPrefix(
 template <typename T>
 __aicore__ inline bool GatherScan(
     TPipe& pipe, LocalTensor<T> tile, GM_ADDR indptr, GM_ADDR selected,
-    GM_ADDR output, GM_ADDR totals, Slice slice, uint64_t src_rows, uint64_t size) {
+    GM_ADDR output, GM_ADDR totals, GM_ADDR starts, Slice slice,
+    uint64_t src_rows, uint64_t size) {
   constexpr bool kWide = sizeof(T) == sizeof(int64_t);
   constexpr uint32_t kIdWords = kScanSize * sizeof(T) / sizeof(int32_t);
   const uint64_t length = slice.end - slice.begin;
-  if (src_rows == 0 || src_rows > kScanCacheRows ||
-      length < 64 || length > kScanSize)
+  if (src_rows == 0 || src_rows > kCsrScanCacheRows ||
+      length < kCsrScanMin || length > kScanSize)
     return false;
   const uint32_t count = static_cast<uint32_t>(length);
   const uint32_t rows = count - (slice.end == size);
@@ -232,13 +241,16 @@ __aicore__ inline bool GatherScan(
   auto a = scan_buf.Get<int32_t>();
   auto b = a[kScanPad + kScanSize];
   auto degrees = a[kScanPad];
-  auto start = b[kScanPad];
   // int32 reuses the input IDs in place. For int64, keep the original IDs
   // until the narrowed IDs have been checked against both 32-bit words.
   LocalTensor<int32_t> words = tile.template ReinterpretCast<int32_t>();
   auto ids = words[kWide ? kIdWords : 0];
   auto offsets = ids[kScanSize];
   auto valid = offsets[kScanSize].ReinterpretCast<uint8_t>();
+  // In int32 the last quarter of tile is free beyond the validation masks.
+  // Keep the starts there while VectorPrefix reuses b and the first two
+  // quarters. The int64 path still uses b as scratch and emits no starts.
+  auto start = kWide ? b[kScanPad] : words[3 * kScanSize];
 
   Load(cache, Global<T>(indptr), table);
   Duplicate(words, 0, kIdWords);
@@ -275,9 +287,10 @@ __aicore__ inline bool GatherScan(
 
   // Bound every intermediate sum even when the same row occurs 256 times.
   // The degree mask follows the ID mask, one bit per compared int32 word.
-  Maxs(start, degrees, 0, kScanSize);
-  Mins(start, start, INT32_MAX / static_cast<int32_t>(kScanSize), kScanSize);
-  Compare(valid[kIdWords / 8], start, degrees, CMPMODE::EQ, kScanSize);
+  auto bounded = b[kScanPad];
+  Maxs(bounded, degrees, 0, kScanSize);
+  Mins(bounded, bounded, INT32_MAX / static_cast<int32_t>(kScanSize), kScanSize);
+  Compare(valid[kIdWords / 8], bounded, degrees, CMPMODE::EQ, kScanSize);
   Fence<HardEvent::V_S>();
   auto bits = valid.ReinterpretCast<uint64_t>();
   for (uint32_t i = 0; i < (kIdWords + kScanSize) / 64; ++i)
@@ -286,12 +299,12 @@ __aicore__ inline bool GatherScan(
   const int32_t sum = VectorPrefix(a, b, offsets, ids, rows, count);
   if constexpr (kWide) Cast(tile, ids, RoundMode::CAST_NONE, count);
   Fence<HardEvent::V_MTE3>();
+  if constexpr (!kWide) {
+    // The CSR sentinel contributes to count but has no source row.
+    if (starts != nullptr) Store(Global<T>(starts)[slice.begin], start, rows);
+  }
   Store(Global<T>(output)[slice.begin], tile, count);
-  Fence<HardEvent::MTE3_S>();
-  auto total = tile.template ReinterpretCast<int64_t>();
-  total.SetValue(0, sum);
-  Fence<HardEvent::S_MTE3>();
-  Store(Global<int64_t>(totals)[GetBlockIdx() * kCsrOffsetStride], total, 1);
+  StoreScanTotal(tile, Global<int64_t>(totals), sum, !kWide && starts != nullptr);
   return true;
 }
 
@@ -403,8 +416,8 @@ __aicore__ inline uint32_t BatchBoundary(uint32_t edge, uint32_t nnz) {
 
 __aicore__ inline void CopyRowBatches(
     TPipe& pipe, LocalTensor<int32_t> tile, EdgeArrays<int32_t>& a,
-    GlobalTensor<int32_t> rows, GlobalTensor<int32_t> prefix,
-    uint32_t count, uint32_t nnz) {
+    GlobalTensor<int32_t> sources, GlobalTensor<int32_t> prefix,
+    uint32_t count, uint32_t nnz, bool have_starts) {
   const uint64_t core = GetBlockIdx();
   const uint32_t cores = GetBlockNum();
   uint32_t row = count * core / cores;
@@ -423,7 +436,7 @@ __aicore__ inline void CopyRowBatches(
   // rows. The edge limit determines completion. Never read past count.
   while (edge < end && row < count) {
     const uint32_t batch = count - row < kBatchRows ? count - row : kBatchRows;
-    Load(tile, rows[row], batch);
+    Load(tile, sources[row], batch);
     Load(ptr, prefix[row], batch + 1);
     Fence<HardEvent::MTE2_S>();
 
@@ -442,13 +455,14 @@ __aicore__ inline void CopyRowBatches(
         return;
       }
       if (n) {
-        const uint32_t id = tile.GetValue(used);
-        const uint32_t src = a.indptr[id] + (edge - ptr.GetValue(used));
+        const uint32_t source = tile.GetValue(used);
+        const uint32_t start = have_starts ? source : a.indptr[source];
+        const uint32_t src = start + (edge - ptr.GetValue(used));
         Load(columns[used * kSlot], a.indices[src], n);
         Load(values[used * kSlot], a.data[src], n);
         edge = stop;
       }
-      tile.SetValue(used, n);  // Replace the consumed row ID with its copy size.
+      tile.SetValue(used, n);  // Reuse the source slot for the copy size.
     }
     Fence<HardEvent::MTE2_MTE3>();
     for (uint32_t i = 0; i < used; ++i) {
@@ -486,7 +500,8 @@ __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADD
       ShiftPointers(tile, Global<T>(indptr), Global<T>(out_ptr), slice, static_cast<T>(-base));
       break;
     case CsrSlicePhase::Scan:
-      if (GatherScan(pipe, tile, indptr, rows, out_ptr, block_offsets, slice,
+      // Scan's out_idx is the optional source-start table, before edge allocation.
+      if (GatherScan(pipe, tile, indptr, rows, out_ptr, block_offsets, out_idx, slice,
                      num_rows, work_size)) break;
       ScanRows(tile, src_ptr, selected, Global<T>(out_ptr), Global<int64_t>(block_offsets),
                slice, num_rows, work_size);
@@ -505,8 +520,12 @@ __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADD
       if constexpr (sizeof(T) == sizeof(int32_t)) {
         if (has_data && num_rows >= GetBlockNum() && num_rows <= INT32_MAX &&
             work_size <= num_rows * kSlot && work_size <= INT32_MAX) {
-          CopyRowBatches(pipe, tile, arrays, Global<T>(rows), Global<T>(out_ptr),
-                         static_cast<uint32_t>(num_rows), static_cast<uint32_t>(work_size));
+          // Copy no longer needs block totals. This argument now points to
+          // the validated starts, or is null if any AIV used ScanRows.
+          const bool have_starts = block_offsets != nullptr;
+          CopyRowBatches(pipe, tile, arrays, Global<T>(have_starts ? block_offsets : rows),
+                         Global<T>(out_ptr), static_cast<uint32_t>(num_rows),
+                         static_cast<uint32_t>(work_size), have_starts);
           break;
         }
       }

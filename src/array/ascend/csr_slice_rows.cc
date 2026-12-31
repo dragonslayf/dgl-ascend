@@ -143,27 +143,42 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
   const uint32_t row_blocks = BlockDim(n + 1, cores);
   auto stream = runtime::getCurrentAscendStream();
   IdArray out_ptr = IdArray::Empty({n + 1}, csr.indptr->dtype, ctx);
-  IdArray offsets = NewIdArray(row_blocks * kCsrOffsetStride, ctx, 64);
   const bool has_data = CSRHasData(csr);
   void* data = has_data ? TensorData(csr.data) : nullptr;
 
+  // Append int32 source starts to the aligned scan workspace. Only the
+  // per-block header travels to the host and back. Keep both alive until
+  // Copy finishes, including when some AIVs fall back to scalar scanning.
+  const int64_t header = static_cast<int64_t>(row_blocks) * kCsrOffsetStride;
+  const bool cache_starts =
+      sizeof(IdType) == sizeof(int32_t) && has_data && n >= kCsrScanMin &&
+      csr.num_rows > 0 && csr.num_rows <= kCsrScanCacheRows &&
+      n + 1 <= static_cast<int64_t>(row_blocks) * kCsrScanSize;
+  IdArray offsets = NewIdArray(header + (cache_starts ? (n + 1) / 2 : 0), ctx, 64);
+  void* starts = cache_starts
+      ? static_cast<int64_t*>(offsets->data) + header
+      : nullptr;
+
   // Scan checks IDs against the input row count. Copy uses the selected
   // row count to map output edge positions back to input rows.
+  // Scan's unused out_idx and Copy's unused block_offsets carry the same
+  // optional table. The original rows remain available to CopySpan.
   auto launch = [&](CsrSlicePhase phase, uint32_t blocks, int64_t num_rows,
                     int64_t items, void* out_idx, void* out_data) {
     ASCEND_CALL(aclrtlaunch_csr_slice_rows(
         blocks, stream, indptr, TensorData(csr.indices), data,
-        TensorData(rows), out_ptr->data, out_idx, out_data, offsets->data,
+        TensorData(rows), out_ptr->data, out_idx, out_data,
+        phase == CsrSlicePhase::Copy ? starts : offsets->data,
         num_rows, items, 0,
         sizeof(IdType), static_cast<uint32_t>(phase), has_data));
   };
-  launch(CsrSlicePhase::Scan, row_blocks, csr.num_rows, n + 1, nullptr,
+  launch(CsrSlicePhase::Scan, row_blocks, csr.num_rows, n + 1, starts,
          nullptr);
   ASCEND_CALL(aclrtSynchronizeStream(stream));
 
   // Read one subtotal per AIV. Repeated rows can make the output larger than
   // the entire input, so allocate edge arrays after summing the subtotals.
-  std::vector<int64_t> block_offsets(offsets->shape[0]);
+  std::vector<int64_t> block_offsets(header);
   const size_t bytes = block_offsets.size() * sizeof(int64_t);
   ASCEND_CALL(aclrtMemcpy(
       block_offsets.data(), bytes, offsets->data, bytes,
@@ -175,6 +190,8 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
     CHECK_GE(count, 0) << "Invalid row ID or prefix overflow in CSRSliceRows";
     CHECK_LE(count, std::numeric_limits<IdType>::max() - nnz)
         << "CSRSliceRows output nnz exceeds the CSR index type";
+    // A single missing slice invalidates the entire table.
+    if (!block_offsets[i * kCsrOffsetStride + 1]) starts = nullptr;
     slot = nnz;
     nnz += count;
   }

@@ -10,6 +10,7 @@ namespace {
 
 constexpr uint32_t kDmaBytes = 32;
 constexpr uint32_t kTileElements = 1024;
+static_assert(kCsrPointerGroup == kDmaBytes / sizeof(int32_t));
 
 struct Slice {
   uint64_t begin;
@@ -134,6 +135,20 @@ __aicore__ inline void WriteRange(LocalTensor<T> tile, GlobalTensor<T> dst,
   }
 }
 
+// Publish both fields in a single DMA. The host only enables the source
+// table when every AIV has materialized its portion of the selected rows.
+template <typename T>
+__aicore__ inline void StoreScanTotal(
+    LocalTensor<T> tile, GlobalTensor<int64_t> totals, int64_t sum,
+    bool wrote_starts) {
+  Fence<HardEvent::MTE3_S>();
+  auto total = tile.template ReinterpretCast<int64_t>();
+  total.SetValue(0, sum);
+  total.SetValue(1, wrote_starts);
+  Fence<HardEvent::S_MTE3>();
+  Store(totals[GetBlockIdx() * kCsrOffsetStride], total, 2);
+}
+
 // Write exclusive row offsets relative to the start of this AIV's slice.
 // The last output slot holds the end offset. Publish the local edge count
 // or -1 for an invalid row, negative degree or prefix overflow.
@@ -168,18 +183,13 @@ __aicore__ inline void ScanRows(LocalTensor<T> tile, const __gm__ T* indptr,
     Store(output[pos], tile, n);
     pos += n;
   }
-  Fence<HardEvent::MTE3_S>();
-  auto total = tile.template ReinterpretCast<int64_t>();
-  total.SetValue(0, sum);
-  Fence<HardEvent::S_MTE3>();
-  Store(totals[GetBlockIdx() * kCsrOffsetStride], total, 1);
+  StoreScanTotal(tile, totals, sum, false);
 }
 
 // Each AIV scans one tile of local offsets in int32, for either CSR width.
 // Reserve at most 128 KiB plus one DMA block for the cached int64 indptr.
-constexpr uint32_t kScanSize = 256;
+constexpr uint32_t kScanSize = kCsrScanSize;
 constexpr uint32_t kScanPad = kScanSize / 2;
-constexpr uint32_t kScanCacheRows = 16384;
 static_assert(kTileElements >= 4 * kScanSize, "Insufficient scan workspace");
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
@@ -266,12 +276,13 @@ __aicore__ inline int32_t VectorPrefix(
 template <typename T>
 __aicore__ inline bool GatherScan(
     TPipe& pipe, LocalTensor<T> tile, GM_ADDR indptr, GM_ADDR selected,
-    GM_ADDR output, GM_ADDR totals, Slice slice, uint64_t src_rows, uint64_t size) {
+    GM_ADDR output, GM_ADDR totals, GM_ADDR starts, Slice slice,
+    uint64_t src_rows, uint64_t size) {
   constexpr bool kWide = sizeof(T) == sizeof(int64_t);
   constexpr uint32_t kIdWords = kScanSize * sizeof(T) / sizeof(int32_t);
   const uint64_t length = slice.end - slice.begin;
-  if (src_rows == 0 || src_rows > kScanCacheRows ||
-      length < 64 || length > kScanSize)
+  if (src_rows == 0 || src_rows > kCsrScanCacheRows ||
+      length < kCsrScanMin || length > kScanSize)
     return false;
   const uint32_t count = static_cast<uint32_t>(length);
   const uint32_t rows = count - (slice.end == size);
@@ -283,13 +294,16 @@ __aicore__ inline bool GatherScan(
   auto a = scan_buf.Get<int32_t>();
   auto b = a[kScanPad + kScanSize];
   auto degrees = a[kScanPad];
-  auto start = b[kScanPad];
   // int32 reuses the input IDs in place. For int64, keep the original IDs
   // until the narrowed IDs have been checked against both 32-bit words.
   LocalTensor<int32_t> words = tile.template ReinterpretCast<int32_t>();
   auto ids = words[kWide ? kIdWords : 0];
   auto offsets = ids[kScanSize];
   auto valid = offsets[kScanSize].ReinterpretCast<uint8_t>();
+  // In int32 the last quarter of tile is free beyond the validation masks.
+  // Keep the starts there across validation and prefix calculation.
+  // The int64 path still uses b as scratch and emits no starts.
+  auto start = kWide ? b[kScanPad] : words[3 * kScanSize];
 
   Load(cache, Global<T>(indptr), table);
   Duplicate(words, 0, kIdWords);
@@ -326,9 +340,11 @@ __aicore__ inline bool GatherScan(
 
   // Bound every intermediate sum even when the same row occurs 256 times.
   // The degree mask follows the ID mask, one bit per compared int32 word.
-  Maxs(start, degrees, 0, kScanSize);
-  Mins(start, start, INT32_MAX / static_cast<int32_t>(kScanSize), kScanSize);
-  Compare(valid[kIdWords / 8], start, degrees, CMPMODE::EQ, kScanSize);
+  auto bounded = b[kScanPad];
+  Maxs(bounded, degrees, 0, kScanSize);
+  constexpr int32_t kMaxDegree = INT32_MAX / static_cast<int32_t>(kScanSize);
+  Mins(bounded, bounded, kMaxDegree, kScanSize);
+  Compare(valid[kIdWords / 8], bounded, degrees, CMPMODE::EQ, kScanSize);
   Fence<HardEvent::V_S>();
   auto bits = valid.ReinterpretCast<uint64_t>();
   for (uint32_t i = 0; i < (kIdWords + kScanSize) / 64; ++i)
@@ -337,12 +353,13 @@ __aicore__ inline bool GatherScan(
   const int32_t sum = VectorPrefix(a, b, offsets, ids, rows, count);
   if constexpr (kWide) Cast(tile, ids, RoundMode::CAST_NONE, count);
   Fence<HardEvent::V_MTE3>();
+  if constexpr (!kWide) {
+    // The CSR sentinel contributes to count but has no source row.
+    if (starts != nullptr) Store(Global<T>(starts)[slice.begin], start, rows);
+  }
   Store(Global<T>(output)[slice.begin], tile, count);
-  Fence<HardEvent::MTE3_S>();
-  auto total = tile.template ReinterpretCast<int64_t>();
-  total.SetValue(0, sum);
-  Fence<HardEvent::S_MTE3>();
-  Store(Global<int64_t>(totals)[GetBlockIdx() * kCsrOffsetStride], total, 1);
+  StoreScanTotal(tile, Global<int64_t>(totals), sum,
+                 !kWide && starts != nullptr);
   return true;
 }
 
@@ -452,11 +469,13 @@ struct CopyDistance<int32_t> {
   using type = uint32_t;
 };
 
-template <typename T, uint32_t Width>
+// Fused groups use the cached source starts and per-group deltas. Other
+// calls use the original row IDs, indptr and already global output prefix.
+template <typename T, uint32_t Width, bool Fused>
 __simt_vf__ __aicore__ inline void CopyRowsSimt(
-    const __gm__ T* indptr, const __gm__ T* indices, const __gm__ T* data,
-    const __gm__ T* rows, const __gm__ T* prefix, __gm__ T* out_idx,
-    __gm__ T* out_data, uint32_t count, uint32_t has_data,
+    const __gm__ T* lookup, const __gm__ T* indices, const __gm__ T* data,
+    const __gm__ T* sources, const __gm__ T* prefix, __gm__ T* out_idx,
+    __gm__ T* out_data, __gm__ T* final_ptr, uint32_t count, uint32_t has_data,
     uint32_t core, uint32_t cores) {
   const uint32_t thread = Simt::GetThreadIdx();
   const uint32_t lane = thread % Width;
@@ -465,9 +484,20 @@ __simt_vf__ __aicore__ inline void CopyRowsSimt(
   const uint32_t stride = cores * groups;
   for (uint32_t r = core * groups + thread / Width;
        r < count; r += stride) {
-    const T begin = prefix[r];
-    const T length = prefix[r + 1] - begin;
-    const T src = indptr[rows[r]];
+    T begin = prefix[r];
+    T end = prefix[r + 1];
+    if constexpr (Fused) {
+      // Read both deltas independently across scan block boundaries.
+      begin += lookup[r / kCsrPointerGroup];
+      end += lookup[(r + 1) / kCsrPointerGroup];
+      // Emit every pointer once, even for rows with no edges.
+      if (lane == 0) {
+        final_ptr[r] = begin;
+        if (r + 1 == count) final_ptr[count] = end;
+      }
+    }
+    const T length = end - begin;
+    const T src = Fused ? sources[r] : lookup[sources[r]];
     // Use unsigned distances so the final increment cannot overflow signed T.
     using Distance = typename CopyDistance<T>::type;
     for (Distance j = lane; j < static_cast<Distance>(length); j += Width) {
@@ -477,23 +507,42 @@ __simt_vf__ __aicore__ inline void CopyRowsSimt(
   }
 }
 
-template <typename T, uint32_t Width, uint32_t Threads>
+template <typename T, uint32_t Width, uint32_t Threads, bool Fused>
 __aicore__ inline void LaunchCopy(
-    const __gm__ T* indptr, GM_ADDR indices, GM_ADDR data, const __gm__ T* rows,
-    GM_ADDR prefix, GM_ADDR out_idx, GM_ADDR out_data, uint64_t count, bool has_data) {
+    const __gm__ T* lookup, GM_ADDR indices, GM_ADDR data,
+    const __gm__ T* sources, GM_ADDR prefix, GM_ADDR out_idx,
+    GM_ADDR out_data, GM_ADDR final_ptr, uint64_t count, bool has_data) {
   static_assert(Threads % Width == 0);
-  Simt::VF_CALL<CopyRowsSimt<T, Width>>(
-      Simt::Dim3(Threads), indptr, reinterpret_cast<const __gm__ T*>(indices),
-      reinterpret_cast<const __gm__ T*>(data), rows, reinterpret_cast<const __gm__ T*>(prefix),
+  Simt::VF_CALL<CopyRowsSimt<T, Width, Fused>>(
+      Simt::Dim3(Threads), lookup, reinterpret_cast<const __gm__ T*>(indices),
+      reinterpret_cast<const __gm__ T*>(data), sources,
+      reinterpret_cast<const __gm__ T*>(prefix),
       reinterpret_cast<__gm__ T*>(out_idx), reinterpret_cast<__gm__ T*>(out_data),
-      static_cast<uint32_t>(count), static_cast<uint32_t>(has_data),
+      reinterpret_cast<__gm__ T*>(final_ptr), static_cast<uint32_t>(count),
+      static_cast<uint32_t>(has_data),
       static_cast<uint32_t>(GetBlockIdx()), static_cast<uint32_t>(GetBlockNum()));
 }
 
+template <typename T, bool Fused>
+__aicore__ inline void DispatchCopy(
+    const __gm__ T* lookup, GM_ADDR indices, GM_ADDR data,
+    const __gm__ T* sources, GM_ADDR prefix, GM_ADDR out_idx,
+    GM_ADDR out_data, GM_ADDR final_ptr, uint64_t count, uint64_t nnz,
+    bool has_data) {
+  if (nnz <= count * 16) {
+    LaunchCopy<T, 8, 512, Fused>(
+        lookup, indices, data, sources, prefix, out_idx, out_data, final_ptr,
+        count, has_data);
+  } else {
+    LaunchCopy<T, 32, 1024, Fused>(
+        lookup, indices, data, sources, prefix, out_idx, out_data, final_ptr,
+        count, has_data);
+  }
+}
 #endif
 
 // Run one phase. work_size counts row pointers
-// for Shift, Scan and AddOffsets, and output edges for Copy and Range.
+// for Shift, Scan and AddOffsets, and output edges for both copies and Range.
 template <typename T>
 __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADDR rows,
                            GM_ADDR out_ptr, GM_ADDR out_idx, GM_ADDR out_data,
@@ -511,8 +560,14 @@ __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADD
       ShiftPointers(tile, Global<T>(indptr), Global<T>(out_ptr), slice, static_cast<T>(-base));
       break;
     case CsrSlicePhase::Scan:
-      if (GatherScan(pipe, tile, indptr, rows, out_ptr, block_offsets, slice,
-                     num_rows, work_size)) break;
+#if !defined(__NPU_ARCH__) || __NPU_ARCH__ != 3510
+      // Never publish a complete source table on a non-SIMT target.
+      out_idx = nullptr;
+#endif
+      if (GatherScan(pipe, tile, indptr, rows, out_ptr, block_offsets, out_idx,
+                     slice, num_rows, work_size)) {
+        break;
+      }
       ScanRows(tile, src_ptr, selected, Global<T>(out_ptr), Global<int64_t>(block_offsets),
                slice, num_rows, work_size);
       break;
@@ -522,19 +577,25 @@ __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADD
       if (delta != 0) ShiftPointers(tile, Global<T>(out_ptr), Global<T>(out_ptr), slice, delta);
       break;
     }
+    case CsrSlicePhase::CopyWithOffsets:
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+      if constexpr (sizeof(T) == sizeof(int32_t)) {
+        // The host passes local prefixes in indptr and starts in rows.
+        auto delta = reinterpret_cast<const __gm__ T*>(block_offsets);
+        DispatchCopy<T, true>(
+            delta, indices, data, selected, indptr, out_idx, out_data, out_ptr,
+            num_rows, work_size, true);
+      }
+#endif
+      break;
     case CsrSlicePhase::Copy: {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
       // Keep the edge-balanced DMA path for few rows or long average rows.
       if (num_rows >= GetBlockNum() && num_rows <= INT32_MAX &&
-          work_size <= num_rows * 128) {
-        // Short rows use a smaller group to avoid leaving most lanes idle.
-        if (work_size <= num_rows * 16) {
-          LaunchCopy<T, 8, 512>(src_ptr, indices, data, selected, out_ptr, out_idx, out_data,
-                                num_rows, has_data);
-        } else {
-          LaunchCopy<T, 32, 1024>(src_ptr, indices, data, selected, out_ptr, out_idx, out_data,
-                                  num_rows, has_data);
-        }
+          work_size <= num_rows * kCsrSimtMaxAverage) {
+        DispatchCopy<T, false>(
+            src_ptr, indices, data, selected, out_ptr, out_idx, out_data,
+            nullptr, num_rows, work_size, has_data);
         break;
       }
 #endif

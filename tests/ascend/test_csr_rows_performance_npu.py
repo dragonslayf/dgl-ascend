@@ -8,6 +8,8 @@ After selecting the physical card and sourcing CANN, run from the repository roo
 --device is the visible logical ID. Each case has 10 warmups and 100 timed
 calls. performance.csv reports mean device time in microseconds. The host
 timestamps in calls.csv only associate device tasks with their API calls.
+The 950 SIMT build fuses AddOffsets into Copy for both discrete timing
+cases. Use --slice-plan separate for a build with three slice launches.
 """
 
 import argparse
@@ -115,14 +117,14 @@ def device_tasks(profile_dir):
             )
 
 
-def elapsed_us(key, tasks):
+def elapsed_us(key, tasks, slice_plan="fused"):
     """Reject missing or extra launches before selecting the operator time."""
     bounds = "csr_get_row_bounds"
     expected = {
         DATA: [bounds, bounds, "full_i32"],
         COLUMNS: [bounds],
         NNZ: ["csr_get_row_nnz"],
-        SLICE: ["csr_slice_rows"] * 3,
+        SLICE: ["csr_slice_rows"] * {"fused": 2, "separate": 3}[slice_plan],
     }[key[0]]
     if key == (SLICE, "full_range"):
         # No compute kernel is needed for [0, 4096) with explicit data.
@@ -137,7 +139,7 @@ def elapsed_us(key, tasks):
     return sum(us for _, us in tasks)
 
 
-def report(profile_dir, output_dir):
+def report(profile_dir, output_dir, slice_plan="fused"):
     calls = read_csv(output_dir / "calls.csv")
     expected = [
         (*key, i) for key in PERFORMANCE for i in range(1, WARMUP + REPEATS + 1)
@@ -159,7 +161,7 @@ def report(profile_dir, output_dir):
         writer = csv.writer(stream)
         writer.writerow(["operator", "case", "call", "phase", "device_us"])
         for (op, name, step), group in zip(expected, groups):
-            us = elapsed_us((op, name), group)
+            us = elapsed_us((op, name), group, slice_plan)
             phase = "warmup" if step <= WARMUP else "formal"
             writer.writerow([op, name, step, phase, us])
             if step > WARMUP:
@@ -180,6 +182,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--device", type=int, default=0, help="Logical NPU index"
+    )
+    parser.add_argument(
+        "--slice-plan",
+        choices=("fused", "separate"),
+        default="fused",
+        help="Expected discrete slice phases for the build under test",
     )
     parser.add_argument(
         "--output-dir",
@@ -214,7 +222,7 @@ def main():
         ],
         check=True,
     )
-    report(profile_dir, output_dir)
+    report(profile_dir, output_dir, args.slice_plan)
     print(f"Completed {len(PERFORMANCE)} cases. Reports in {output_dir}")
 
 

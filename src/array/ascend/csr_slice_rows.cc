@@ -10,6 +10,7 @@
 #include <limits>
 #include <vector>
 
+#include "../../runtime/workspace.h"
 #include "aclrtlaunch_csr_slice_rows.h"
 #include "csr_row_bounds.h"
 #include "csr_slice_rows_tiling.h"
@@ -50,12 +51,28 @@ uint32_t VectorCores(DGLContext ctx) {
   return static_cast<uint32_t>(count);
 }
 
-// For items > 0, request one AIV per group of up to kItemsPerCore elements,
+// For items > 0, request one AIV per group of up to kCsrScanSize elements,
 // capped by the available AIVs. Scan and AddOffsets must use the same grid.
 uint32_t BlockDim(uint64_t items, uint32_t cores) {
-  constexpr uint64_t kItemsPerCore = 256;
   return static_cast<uint32_t>(
-      std::min<uint64_t>(cores, (items - 1) / kItemsPerCore + 1));
+      std::min<uint64_t>(cores, (items - 1) / kCsrScanSize + 1));
+}
+
+// Match CoreSlice<int32_t> in units of 32 bytes. The last scan block owns
+// the partial group, if any, including the final CSR pointer.
+std::vector<int32_t> ExpandOffsets(
+    const std::vector<int64_t>& offsets, uint32_t blocks, int64_t n) {
+  const int64_t groups = (n + 1) / kCsrPointerGroup;
+  const int64_t share = groups / blocks;
+  const int64_t extra = groups % blocks;
+  std::vector<int32_t> delta(n / kCsrPointerGroup + 1);
+  auto first = delta.begin();
+  for (uint32_t i = 0; i < blocks; ++i) {
+    auto last = i + 1 == blocks ? delta.end() : first + share + (i < extra);
+    std::fill(first, last, static_cast<int32_t>(offsets[i * kCsrOffsetStride]));
+    first = last;
+  }
+  return delta;
 }
 
 }  // namespace
@@ -136,6 +153,7 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
   const auto ctx = csr.indptr->ctx;
   const int64_t n = rows->shape[0];
   CHECK_GE(n, 0);
+  CHECK_LT(n, std::numeric_limits<int64_t>::max());  // n + 1 pointers
   CHECK(n == 0 || rows.IsContiguous());
   CHECK_NO_OVERFLOW(csr.indptr->dtype, n);
   ASCEND_CALL(aclrtSetDevice(ctx.device_id));
@@ -143,30 +161,53 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
   const uint32_t row_blocks = BlockDim(n + 1, cores);
   auto stream = runtime::getCurrentAscendStream();
   IdArray out_ptr = IdArray::Empty({n + 1}, csr.indptr->dtype, ctx);
-  IdArray offsets = NewIdArray(row_blocks * kCsrOffsetStride, ctx, 64);
   const bool has_data = CSRHasData(csr);
   void* data = has_data ? TensorData(csr.data) : nullptr;
 
-  // Scan checks IDs against the input row count. Copy uses the selected
-  // row count to map output edge positions back to input rows.
+  // Only multi-block vector scans with explicit int32 data can fuse.
+  // Actual eligibility also depends on every block succeeding and on nnz.
+  const bool try_fusion =
+      sizeof(IdType) == sizeof(int32_t) && has_data && row_blocks > 1 &&
+      csr.num_rows > 0 && csr.num_rows <= kCsrScanCacheRows &&
+      n + 1 <= static_cast<int64_t>(row_blocks) * kCsrScanSize;
+
+  // Layout in 64-byte lines: totals (later deltas), starts, local prefix.
+  // The last pointer is n. Its delta is at n / kCsrPointerGroup.
+  constexpr int64_t kIntsPerLine = 64 / sizeof(int32_t);
+  const int64_t delta_lines = n / kCsrPointerGroup / kIntsPerLine + 1;
+  const int64_t header_lines = try_fusion
+      ? std::max<int64_t>(row_blocks, delta_lines)
+      : row_blocks;
+  const int64_t row_lines = try_fusion ? n / kIntsPerLine + 1 : 0;
+  runtime::Workspace<int64_t> scratch(
+      runtime::DeviceAPI::Get(ctx), ctx,
+      (header_lines + 2 * row_lines) * kCsrOffsetStride);
+  auto* offsets = scratch.get();
+  void* starts =
+      try_fusion ? offsets + header_lines * kCsrOffsetStride : nullptr;
+  void* raw = try_fusion
+      ? offsets + (header_lines + row_lines) * kCsrOffsetStride
+      : out_ptr->data;
+
+  // Scan uses out_idx for the optional source starts before edge allocation.
+  // Keep the original row IDs available for the fallback copy.
   auto launch = [&](CsrSlicePhase phase, uint32_t blocks, int64_t num_rows,
                     int64_t items, void* out_idx, void* out_data) {
     ASCEND_CALL(aclrtlaunch_csr_slice_rows(
         blocks, stream, indptr, TensorData(csr.indices), data,
-        TensorData(rows), out_ptr->data, out_idx, out_data, offsets->data,
-        num_rows, items, 0,
-        sizeof(IdType), static_cast<uint32_t>(phase), has_data));
+        TensorData(rows), phase == CsrSlicePhase::Scan ? raw : out_ptr->data,
+        out_idx, out_data, offsets, num_rows, items, 0, sizeof(IdType),
+        static_cast<uint32_t>(phase), has_data));
   };
-  launch(CsrSlicePhase::Scan, row_blocks, csr.num_rows, n + 1, nullptr,
-         nullptr);
+  launch(CsrSlicePhase::Scan, row_blocks, csr.num_rows, n + 1, starts, nullptr);
   ASCEND_CALL(aclrtSynchronizeStream(stream));
 
   // Read one subtotal per AIV. Repeated rows can make the output larger than
   // the entire input, so allocate edge arrays after summing the subtotals.
-  std::vector<int64_t> block_offsets(offsets->shape[0]);
+  std::vector<int64_t> block_offsets(row_blocks * kCsrOffsetStride);
   const size_t bytes = block_offsets.size() * sizeof(int64_t);
   ASCEND_CALL(aclrtMemcpy(
-      block_offsets.data(), bytes, offsets->data, bytes,
+      block_offsets.data(), bytes, offsets, bytes,
       ACL_MEMCPY_DEVICE_TO_HOST));
   int64_t nnz = 0;
   for (uint32_t i = 0; i < row_blocks; ++i) {
@@ -175,24 +216,53 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
     CHECK_GE(count, 0) << "Invalid row ID or prefix overflow in CSRSliceRows";
     CHECK_LE(count, std::numeric_limits<IdType>::max() - nnz)
         << "CSRSliceRows output nnz exceeds the CSR index type";
+    // A single missing slice invalidates the entire table.
+    if (!block_offsets[i * kCsrOffsetStride + 1]) starts = nullptr;
     slot = nnz;
     nnz += count;
   }
 
   IdArray out_idx = IdArray::Empty({nnz}, csr.indices->dtype, ctx);
   IdArray out_data = IdArray::Empty({nnz}, csr.indptr->dtype, ctx);
-  if (nnz > 0) {
+  const uint32_t copy_blocks = nnz > 0 ? BlockDim(nnz, cores) : 0;
+  if (starts != nullptr && nnz > 0 && n >= copy_blocks &&
+      nnz <= n * kCsrSimtMaxAverage) {
+    // A group reads both ends of its row. Keep the local prefixes
+    // read-only so a neighbor cannot observe an already shifted end.
+    auto delta = ExpandOffsets(block_offsets, row_blocks, n);
+    const size_t delta_bytes = delta.size() * sizeof(int32_t);
+    ASCEND_CALL(aclrtMemcpy(
+        offsets, delta_bytes, delta.data(), delta_bytes,
+        ACL_MEMCPY_HOST_TO_DEVICE));
+    // The fused phase consumes local prefixes and cached starts in place
+    // of the input indptr and row IDs, respectively.
+    ASCEND_CALL(aclrtlaunch_csr_slice_rows(
+        copy_blocks, stream, raw, TensorData(csr.indices), data, starts,
+        out_ptr->data, out_idx->data, out_data->data, offsets, n, nnz, 0,
+        sizeof(IdType), static_cast<uint32_t>(CsrSlicePhase::CopyWithOffsets),
+        has_data));
+  } else {
+    // Only a late fallback needs to move the local prefixes. This also
+    // preserves the all-zero row pointers when every selected row is empty.
+    if (try_fusion) {
+      const size_t size = out_ptr.GetSize();
+      ASCEND_CALL(aclrtMemcpy(
+          out_ptr->data, size, raw, size, ACL_MEMCPY_DEVICE_TO_DEVICE));
+    }
+    if (nnz == 0) {
+      return CSRMatrix(n, csr.num_cols, out_ptr, out_idx, out_data, csr.sorted);
+    }
     if (row_blocks > 1) {
       ASCEND_CALL(aclrtMemcpy(
-          offsets->data, bytes, block_offsets.data(), bytes,
+          offsets, bytes, block_offsets.data(), bytes,
           ACL_MEMCPY_HOST_TO_DEVICE));
       launch(CsrSlicePhase::AddOffsets, row_blocks, csr.num_rows, n + 1,
              nullptr, nullptr);
     }
-    launch(CsrSlicePhase::Copy, BlockDim(nnz, cores), n, nnz, out_idx->data,
+    launch(CsrSlicePhase::Copy, copy_blocks, n, nnz, out_idx->data,
            out_data->data);
-    ASCEND_CALL(aclrtSynchronizeStream(stream));
   }
+  ASCEND_CALL(aclrtSynchronizeStream(stream));
   return CSRMatrix(n, csr.num_cols, out_ptr, out_idx, out_data, csr.sorted);
 #else
   LOG(FATAL) << "Ascend support is not compiled.";

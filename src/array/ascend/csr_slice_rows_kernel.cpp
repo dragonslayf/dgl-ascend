@@ -401,10 +401,21 @@ __aicore__ inline void CopyEdges(LocalTensor<T> tile, EdgeArrays<T>& a,
 }
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
-// Stage columns and edge IDs together. Each row has two 128-element slots.
-constexpr uint32_t kBatchRows = 64;
-constexpr uint32_t kSlot = 128;
-static_assert(2 * kBatchRows * kSlot * sizeof(int32_t) <= 64 * 1024);
+// Largest multiple of 8 rows that fits the A2 UB with disjoint inputs
+// and packed outputs, after 4 KiB of metadata and the runtime reserve.
+constexpr uint32_t kBatchRows = 88;
+constexpr uint32_t kMaxSegment = 128;
+constexpr uint32_t kLongSegment = UINT32_MAX;
+constexpr uint32_t kLaneCount = 64;  // One 256-byte repeat per mask word.
+constexpr uint32_t kBatchElements = kBatchRows * kMaxSegment;
+static_assert(kMaxSegment == 2 * kLaneCount);
+static_assert(kBatchRows % (kDmaBytes / sizeof(int32_t)) == 0);
+// Leave one DMA block after the last prefix chunk for its padded tail.
+constexpr uint32_t kMaskBase = 2 * kBatchRows + kDmaBytes / sizeof(int32_t);
+static_assert(kTileElements >= kMaskBase + 2 * (kBatchElements / kLaneCount));
+
+static_assert((4 * kBatchElements + kTileElements) * sizeof(int32_t) <=
+              192 * 1024 - 8 * 1024 - 256);
 
 // Round both sides of an interior row boundary the same way. If the row
 // straddles a DMA block, the preceding AIV owns that block in its entirety.
@@ -412,6 +423,42 @@ __aicore__ inline uint32_t BatchBoundary(uint32_t edge, uint32_t nnz) {
   constexpr uint32_t align = kDmaBytes / sizeof(int32_t);
   const uint32_t rounded = (edge + align - 1) / align * align;
   return rounded < nnz ? rounded : nnz;
+}
+
+// Stage nonempty row fragments in order. Keep the long-row replay and
+// GM stores outside the loop so all staged data can be discarded safely.
+// The same mask selects the live lanes of the columns and edge IDs.
+template <bool HaveStarts>
+__aicore__ inline uint32_t StageRows(
+    LocalTensor<int32_t> tile, LocalTensor<int32_t> columns, EdgeArrays<int32_t>& a,
+    uint32_t batch, uint32_t end, uint32_t& edge) {
+  auto ptr = tile[kBatchRows];
+  auto masks = tile[kMaskBase].ReinterpretCast<uint64_t>();
+  auto values = columns[kBatchElements];
+  uint64_t row_begin = ptr.GetValue(0);
+  uint64_t pos = edge;
+  uint32_t slots = 0;
+  for (uint32_t i = 0; i < batch && pos < end; ++i) {
+    const uint64_t next = ptr.GetValue(i + 1);
+    const uint64_t stop = next < end ? next : end;
+    if (stop > pos) {
+      if (stop - pos > kMaxSegment) return kLongSegment;
+      const uint32_t n = static_cast<uint32_t>(stop - pos);
+      const uint32_t source = tile.GetValue(i);
+      const uint64_t start = HaveStarts ? source : a.indptr[source];
+      const uint64_t src = start + (pos - row_begin);
+      Load(columns[slots * kLaneCount], a.indices[src], n);
+      Load(values[slots * kLaneCount], a.data[src], n);
+      // Each slot holds 64 entries. For 65..128 entries keep the first
+      // slot in full. A full final slot must shift by zero, never by 64.
+      if (n > kLaneCount) masks.SetValue(slots++, UINT64_MAX);
+      masks.SetValue(slots++, UINT64_MAX >> ((kLaneCount - n) & (kLaneCount - 1)));
+      pos = stop;
+    }
+    row_begin = next;
+  }
+  edge = static_cast<uint32_t>(pos);  // pos <= end <= INT32_MAX
+  return slots;
 }
 
 __aicore__ inline void CopyRowBatches(
@@ -422,61 +469,59 @@ __aicore__ inline void CopyRowBatches(
   const uint32_t cores = GetBlockNum();
   uint32_t row = count * core / cores;
   const uint32_t limit = count * (core + 1) / cores;
-  uint32_t edge = BatchBoundary(a.prefix[row], nnz);
-  const uint32_t end = BatchBoundary(a.prefix[limit], nnz);
-  if (edge >= end) return;
+  uint32_t edge = 0;
+  uint32_t end = 0;
 
   TBuf<TPosition::VECCALC> buffer;
-  pipe.InitBuffer(buffer, 2 * kBatchRows * kSlot * sizeof(int32_t));
+  pipe.InitBuffer(buffer, 4 * kBatchElements * sizeof(int32_t));
   auto columns = buffer.Get<int32_t>();
-  auto values = columns[kBatchRows * kSlot];
-  static_assert(kTileElements >= 2 * kBatchRows + kDmaBytes / sizeof(int32_t));
+  auto values = columns[kBatchElements];
+  auto packed_cols = values[kBatchElements];
+  auto packed_data = packed_cols[kBatchElements];
   auto ptr = tile[kBatchRows];
+  auto mask = tile[kMaskBase].ReinterpretCast<uint64_t>();
   // A rounded boundary can include edges of later rows, even past empty
   // rows. The edge limit determines completion. Never read past count.
-  while (edge < end && row < count) {
+  while (row < count) {
     const uint32_t batch = count - row < kBatchRows ? count - row : kBatchRows;
     Load(tile, sources[row], batch);
     Load(ptr, prefix[row], batch + 1);
     Fence<HardEvent::MTE2_S>();
 
-    uint32_t dst = edge;
-    uint32_t used = 0;
-    for (; used < batch && edge < end; ++used) {
-      const uint32_t next = ptr.GetValue(used + 1);
-      const uint32_t stop = next < end ? next : end;
-      const uint32_t n = stop > edge ? stop - edge : 0;
-      if (n > kSlot) {
-        // Nothing in this batch has been written. Replay its first edge
-        // through the end of this AIV's range using the generic copy.
-        Fence<HardEvent::MTE2_MTE3>();
-        Fence<HardEvent::S_MTE2>();
-        CopySpan(tile, a, {dst, end}, count, true);
-        return;
-      }
-      if (n) {
-        const uint32_t source = tile.GetValue(used);
-        const uint32_t start = have_starts ? source : a.indptr[source];
-        const uint32_t src = start + (edge - ptr.GetValue(used));
-        Load(columns[used * kSlot], a.indices[src], n);
-        Load(values[used * kSlot], a.data[src], n);
-        edge = stop;
-      }
-      tile.SetValue(used, n);  // Reuse the source slot for the copy size.
+    if (end == 0) {
+      // Both boundary pointers are usually in the first prefix load.
+      const uint32_t last = limit - row <= batch ? ptr.GetValue(limit - row)
+                                                 : a.prefix[limit];
+      edge = BatchBoundary(ptr.GetValue(0), nnz);
+      end = BatchBoundary(last, nnz);
+      if (edge >= end) return;
     }
-    Fence<HardEvent::MTE2_MTE3>();
-    for (uint32_t i = 0; i < used; ++i) {
-      const uint32_t n = tile.GetValue(i);
-      if (!n) continue;
-      Store(a.out_indices[dst], columns[i * kSlot], n);
-      Store(a.out_data[dst], values[i * kSlot], n);
-      dst += n;
-    }
-    row += used;
-    if (edge < end) {
+    const uint32_t dst = edge;
+    const uint32_t slots = have_starts
+        ? StageRows<true>(tile, columns, a, batch, end, edge)
+        : StageRows<false>(tile, columns, a, batch, end, edge);
+    if (slots == kLongSegment) {
+      // Replay from the first unstored edge, including all staged rows.
+      Fence<HardEvent::MTE2_MTE3>();
       Fence<HardEvent::S_MTE2>();
-      Fence<HardEvent::MTE3_MTE2>();
+      CopySpan(tile, a, {dst, end}, count, true);
+      return;
     }
+    if (slots != 0) {
+      WaitForVectorInput();
+      // Counter mode with a single repeat consumes a contiguous bit mask.
+      const uint32_t elements = slots * kLaneCount;
+      auto bits = mask.ReinterpretCast<uint32_t>();
+      uint64_t retained = 0;
+      GatherMask(packed_cols, columns, bits, true, elements, {1, 1, 8, 1}, retained);
+      GatherMask(packed_data, values, bits, true, elements, {1, 1, 8, 1}, retained);
+      Fence<HardEvent::V_MTE3>();
+      Store(a.out_indices[dst], packed_cols, edge - dst);
+      Store(a.out_data[dst], packed_data, edge - dst);
+    }
+    if (edge == end) return;
+    row += batch;
+    PipeBarrier<PIPE_ALL>();
   }
 }
 #endif
@@ -519,7 +564,7 @@ __aicore__ inline void Run(GM_ADDR indptr, GM_ADDR indices, GM_ADDR data, GM_ADD
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
       if constexpr (sizeof(T) == sizeof(int32_t)) {
         if (has_data && num_rows >= GetBlockNum() && num_rows <= INT32_MAX &&
-            work_size <= num_rows * kSlot && work_size <= INT32_MAX) {
+            work_size <= num_rows * kMaxSegment && work_size <= INT32_MAX) {
           // Copy no longer needs block totals. This argument now points to
           // the validated starts, or is null if any AIV used ScanRows.
           const bool have_starts = block_offsets != nullptr;
